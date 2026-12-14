@@ -63,6 +63,52 @@ Pour restaurer : arrêter le service, conserver l'ensemble de la base actuelle e
 
 Compiler une nouvelle version séparément, sauvegarder SQLite, basculer le lien `current` et redémarrer le service. Vérifier immédiatement `/api/health`, `/api/festival` et les routes du frontend. Revenir au lien précédent seulement si son code reste compatible avec les migrations appliquées ; sinon utiliser une procédure de restauration préparée. La base reste toujours hors des répertoires de version.
 
+## Déploiement automatique depuis GitHub Actions
+
+[Le workflow de production](../.github/workflows/production.yml) vérifie le lint, les tests et la compilation sur les PR vers `main`. Chaque mise à jour de `main`, après un merge ou un push direct, déclenche les mêmes vérifications et conserve la version compilée dans un artefact GitHub Actions. Le VPS effectue une requête HTTPS sortante toutes les cinq minutes environ et récupère la version validée la plus récente. Les mises à jour rapprochées peuvent être regroupées.
+
+L’artefact contient le frontend, l’API et ses dépendances de production. Le service existant continue de lire `/etc/festi-app.env` et `/var/lib/festi-app/festi.sqlite`. Avant la bascule, le script sauvegarde SQLite et vérifie les migrations sur une copie. Il redémarre ensuite `festi-app` et contrôle le site public. Les vérifications et le déploiement s’appliquent à Festi App. Maestro continue d’utiliser sa configuration Nginx et ses services actuels.
+
+### Activation sur le VPS existant
+
+1. Vérifier le service existant, le port local `3001`, le chemin de Node.js `/usr/bin/node` (version 24.14 ou supérieure dans la branche 24), l’utilisateur système `festi-app`, le chemin SQLite et les droits sur les répertoires de version. Les commandes `curl`, `jq`, `unzip`, `tar`, `sqlite3` et `flock` doivent être disponibles. Le VPS doit joindre `api.github.com`, le stockage des artefacts GitHub et `https://dms-app.fr` en HTTPS.
+2. Créer un jeton GitHub à permissions fines pour le seul dépôt `FlowHartigan/festi-app`, avec la permission **Actions: Read-only**. Dans la session SSH du VPS, créer le fichier privé puis l’ouvrir avec `sudoedit`.
+
+   ```sh
+   sudo touch /etc/festi-app-deploy.github
+   sudo chown root:root /etc/festi-app-deploy.github
+   sudo chmod 600 /etc/festi-app-deploy.github
+   sudoedit /etc/festi-app-deploy.github
+   ```
+
+   Enregistrer une seule ligne au format `Authorization: Bearer <jeton>`. GitHub exige une authentification pour le téléchargement. Renouveler le jeton à son expiration.
+3. Depuis une copie du dépôt contenant ces fichiers, installer le script et les unités.
+
+   ```sh
+   sudo install -m 0755 deploy/festi-app-deploy /usr/local/sbin/festi-app-deploy
+   sudo install -m 0644 deploy/festi-app-deploy.{service,timer} /etc/systemd/system/
+   sudo systemctl daemon-reload
+   ```
+
+4. Après le premier workflow réussi sur `main`, télécharger et vérifier l’artefact sans basculer de version.
+
+   ```sh
+   sudo /usr/local/sbin/festi-app-deploy --check
+   ```
+
+   Quand cette vérification est réussie, activer le timer. Cette commande autorise la première mise à jour automatique.
+
+   ```sh
+   sudo systemctl enable --now festi-app-deploy.timer
+   sudo journalctl -u festi-app-deploy.service -n 50
+   ```
+
+### Échec ou retour arrière
+
+Les versions sont dans `/var/www/festi-app/releases/ci-<commit>` et les sauvegardes dans `/var/backups/festi-app/ci-*`. Le répertoire de sauvegarde contient aussi le chemin de la version précédente. En cas d’échec après la bascule, le script rétablit le lien d’origine si les versions des migrations sont identiques. Une base migrée est conservée pour vérification manuelle afin de préserver les réponses reçues depuis la sauvegarde. Le journal indique le résultat et l’emplacement de la sauvegarde.
+
+Pour une intervention manuelle, arrêter le timer avec `sudo systemctl stop festi-app-deploy.timer` et attendre la fin d’un déploiement éventuel. Après diagnostic, supprimer `/var/lib/festi-app-deploy/failed` pour autoriser une nouvelle tentative du même commit, puis relancer le timer. Garder les versions et sauvegardes utiles lors de l’entretien du disque.
+
 ## Livraison de la refonte 0.2.0
 
 La refonte ne modifie aucun module serveur, aucune migration et aucune dépendance. Compiler depuis le commit validé et livrer dist, dist-server, package.json et package-lock.json dans une nouvelle release. Comparer dist-server à la release active avant la bascule : toute différence doit être examinée, pas déployée implicitement. Les dépendances de production existantes peuvent être recopiées puisque leurs versions sont inchangées.

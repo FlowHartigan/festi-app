@@ -1,0 +1,13 @@
+[Unit]
+Description=Mise à jour de Festi App depuis GitHub Actions
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/festi-app-deploy
+StateDirectory=festi-app-deploy
+StateDirectoryMode=0700
+UMask=0077
+PrivateTmp=true
+TimeoutStartSec=10min

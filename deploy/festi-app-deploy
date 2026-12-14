@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+app=/var/www/festi-app
+database=/var/lib/festi-app/festi.sqlite
+state=/var/lib/festi-app-deploy
+auth=/etc/festi-app-deploy.github
+github=https://api.github.com/repos/FlowHartigan/festi-app
+site=https://dms-app.fr
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+github_get() {
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --max-time 120 --header @"$auth" --header 'Accept: application/vnd.github+json' "$1"
+}
+
+sqlite() { sqlite3 -batch -bail -cmd '.timeout 5000' "$@"; }
+migrations() { sqlite "$1" 'SELECT version FROM migrations ORDER BY version;'; }
+
+check_local() {
+  curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:3001/api/health |
+    jq -e '.status == "ok"' >/dev/null
+}
+
+check_site() {
+  local route
+  for route in / /line-up /plan /informations /compte /organisateur /api/health /api/festival; do
+    [[ $(curl -fsS --max-time 10 -o /dev/null -w '%{http_code}' "$site$route") == 200 ]] || return 1
+  done
+}
+
+switch_release() {
+  ln -s "$1" "$work/current"
+  mv -Tf "$work/current" "$app/current"
+}
+
+wait_for_api() {
+  local attempt
+  for attempt in {1..20}; do
+    if check_local 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+[[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || fail 'Usage : festi-app-deploy [--check]'
+[[ $EUID == 0 ]] || fail 'Exécuter le déploiement avec sudo.'
+[[ -s $auth && -f $database && -L $app/current ]] || fail 'Configuration GitHub, base ou lien current absent.'
+[[ $(stat -c '%u:%a' "$auth") == 0:600 ]] || fail 'Le fichier GitHub doit appartenir à root et être en mode 600.'
+previous=$(readlink -e "$app/current")
+[[ $previous == "$app/releases/"* ]] || fail 'Le lien current doit pointer vers releases.'
+install -d -m 700 "$state"
+exec 9>"$state/lock"
+flock -n 9 || exit 0
+
+runs=$(github_get "$github/actions/workflows/production.yml/runs?branch=main&event=push&status=success&per_page=1")
+run=$(jq -c '.workflow_runs | if type == "array" then .[0] else error("workflow_runs invalide") end' <<<"$runs")
+if [[ $run == null ]]; then
+  [[ $# == 0 ]] || fail 'Aucune compilation de main réussie dans GitHub Actions.'
+  exit 0
+fi
+sha=$(jq -er '.head_sha | select(test("^[a-f0-9]{40}$"))' <<<"$run")
+run_id=$(jq -er '.id | select(type == "number")' <<<"$run")
+release="$app/releases/ci-$sha"
+
+if [[ $# == 0 ]]; then
+  if [[ -f $state/failed && $(cat "$state/failed") == "$sha" ]]; then
+    fail "La version $sha a déjà échoué. Vérifier le journal avant de relancer."
+  fi
+  [[ $previous != "$release" ]] || exit 0
+fi
+
+artifacts=$(github_get "$github/actions/runs/$run_id/artifacts?name=festi-app-production")
+artifact=$(jq -ec '.artifacts | map(select(.name == "festi-app-production" and .expired == false)) |
+  if length == 1 then .[0] else error("artefact absent, expiré ou ambigu") end' <<<"$artifacts")
+artifact_id=$(jq -er '.id | select(type == "number")' <<<"$artifact")
+digest=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$")) | ltrimstr("sha256:")' <<<"$artifact")
+
+work=$(mktemp -d "$app/.deploy.XXXXXXXX")
+stage=
+cleanup() {
+  rm -rf -- "$work"
+  if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+}
+trap cleanup EXIT
+
+github_get "$github/actions/artifacts/$artifact_id/zip" > "$work/artifact.zip"
+printf '%s  %s\n' "$digest" "$work/artifact.zip" | sha256sum --check --status ||
+  fail 'Empreinte de l’artefact GitHub incorrecte.'
+check_local
+check_site
+if [[ $# == 1 ]]; then
+  printf 'GitHub et le site répondent. Artefact vérifié pour %s.\n' "$sha"
+  exit 0
+fi
+
+stage=$(mktemp -d "$app/releases/.incoming.XXXXXXXX")
+unzip -p "$work/artifact.zip" festi-app.tar.gz |
+  tar --extract --gzip --directory "$stage" --no-same-owner --no-same-permissions
+[[ -f $stage/dist/index.html && -f $stage/dist-server/server/index.js &&
+   -f $stage/dist-server/server/migrate.js && -d $stage/node_modules ]] ||
+  fail 'La version compilée est incomplète.'
+chmod -R a+rX "$stage"
+
+install -d -m 700 /var/backups/festi-app
+backup=$(mktemp -d "/var/backups/festi-app/ci-${sha:0:12}.XXXXXXXX")
+printf '%s\n' "$previous" > "$backup/previous-release"
+sqlite "$database" ".backup '$backup/festi.sqlite'"
+[[ $(sqlite "$backup/festi.sqlite" 'PRAGMA integrity_check;') == ok ]] ||
+  fail 'La sauvegarde SQLite a échoué au contrôle d’intégrité.'
+before=$(migrations "$backup/festi.sqlite")
+
+preflight=$(mktemp -d "$stage/.preflight.XXXXXXXX")
+cp "$backup/festi.sqlite" "$preflight/festi.sqlite"
+chown -R festi-app:festi-app "$preflight"
+runuser -u festi-app -- env NODE_ENV=production DATABASE_PATH="$preflight/festi.sqlite" \
+  /usr/bin/node "$stage/dist-server/server/migrate.js"
+[[ $(sqlite "$preflight/festi.sqlite" 'PRAGMA integrity_check;') == ok ]] ||
+  fail 'La copie SQLite migrée a échoué au contrôle d’intégrité.'
+rm -rf -- "$preflight"
+
+# La version peut déjà exister après une tentative interrompue.
+if [[ ! -e $release ]]; then
+  mv -T "$stage" "$release"
+  stage=
+fi
+failed=$(mktemp "$state/.failed.XXXXXXXX")
+printf '%s\n' "$sha" > "$failed"
+mv -T "$failed" "$state/failed"
+switch_release "$release"
+
+if systemctl restart festi-app.service && wait_for_api && check_site; then
+  rm -f -- "$state/failed"
+  printf 'Version %s déployée. Sauvegarde SQLite dans %s.\n' "$sha" "$backup"
+  exit 0
+fi
+
+# Un retour du code est sûr uniquement si aucune migration n’a été appliquée.
+if after=$(migrations "$database") && [[ $before == "$after" ]]; then
+  switch_release "$previous"
+  if systemctl restart festi-app.service && wait_for_api; then
+    fail "Échec de la version $sha. Retour à $previous. Sauvegarde dans $backup."
+  fi
+  fail "Échec de la version $sha. Le lien précédent a été rétabli mais l’API ne répond pas. Sauvegarde dans $backup."
+fi
+fail "Échec de la version $sha avec une base migrée ou inaccessible. Sauvegarde dans $backup. Vérifier avant toute restauration."
