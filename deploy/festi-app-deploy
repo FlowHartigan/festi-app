@@ -8,12 +8,14 @@ state=/var/lib/festi-app-deploy
 auth=/etc/festi-app-deploy.github
 github=https://api.github.com/repos/FlowHartigan/festi-app
 site=https://dms-app.fr
+builder=festi-app-build
+github_headers=()
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 github_get() {
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --max-time 120 --header @"$auth" --header 'Accept: application/vnd.github+json' "$1"
+    --max-time 120 "${github_headers[@]}" --header 'Accept: application/vnd.github+json' "$1"
 }
 
 sqlite() { sqlite3 -batch -bail -cmd '.timeout 5000' "$@"; }
@@ -47,8 +49,13 @@ wait_for_api() {
 
 [[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || fail 'Usage : festi-app-deploy [--check]'
 [[ $EUID == 0 ]] || fail 'Exécuter le déploiement avec sudo.'
-[[ -s $auth && -f $database && -L $app/current ]] || fail 'Configuration GitHub, base ou lien current absent.'
-[[ $(stat -c '%u:%a' "$auth") == 0:600 ]] || fail 'Le fichier GitHub doit appartenir à root et être en mode 600.'
+[[ -f $database && -L $app/current ]] || fail 'Base SQLite ou lien current absent.'
+if ! getent passwd "$builder" >/dev/null; then
+  [[ -s $auth ]] || fail 'Utilisateur de compilation absent. Lancer deploy/activer-deploiement.'
+  [[ $(stat -c '%u:%a' "$auth") == 0:600 ]] ||
+    fail 'Le fichier GitHub doit appartenir à root et être en mode 600.'
+  github_headers=(--header @"$auth")
+fi
 previous=$(readlink -e "$app/current")
 [[ $previous == "$app/releases/"* ]] || fail 'Le lien current doit pointer vers releases.'
 install -d -m 700 "$state"
@@ -72,36 +79,53 @@ if [[ $# == 0 ]]; then
   [[ $previous != "$release" ]] || exit 0
 fi
 
-artifacts=$(github_get "$github/actions/runs/$run_id/artifacts?name=festi-app-production")
-artifact=$(jq -ec '.artifacts | map(select(.name == "festi-app-production" and .expired == false)) |
-  if length == 1 then .[0] else error("artefact absent, expiré ou ambigu") end' <<<"$artifacts")
-artifact_id=$(jq -er '.id | select(type == "number")' <<<"$artifact")
-digest=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$")) | ltrimstr("sha256:")' <<<"$artifact")
-
 work=$(mktemp -d "$app/.deploy.XXXXXXXX")
 stage=
+build=
 cleanup() {
   rm -rf -- "$work"
   if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+  if [[ -n $build ]]; then rm -rf -- "$build"; fi
 }
 trap cleanup EXIT
 
-github_get "$github/actions/artifacts/$artifact_id/zip" > "$work/artifact.zip"
-printf '%s  %s\n' "$digest" "$work/artifact.zip" | sha256sum --check --status ||
-  fail 'Empreinte de l’artefact GitHub incorrecte.'
 check_local
 check_site
-if [[ $# == 1 ]]; then
-  printf 'GitHub et le site répondent. Artefact vérifié pour %s.\n' "$sha"
-  exit 0
+stage=$(mktemp -d "$app/releases/.incoming.XXXXXXXX")
+
+if (( ${#github_headers[@]} )); then
+  artifacts=$(github_get "$github/actions/runs/$run_id/artifacts?name=festi-app-production")
+  artifact=$(jq -ec '.artifacts | map(select(.name == "festi-app-production" and .expired == false)) |
+    if length == 1 then .[0] else error("artefact absent, expiré ou ambigu") end' <<<"$artifacts")
+  artifact_id=$(jq -er '.id | select(type == "number")' <<<"$artifact")
+  digest=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$")) | ltrimstr("sha256:")' <<<"$artifact")
+  github_get "$github/actions/artifacts/$artifact_id/zip" > "$work/artifact.zip"
+  printf '%s  %s\n' "$digest" "$work/artifact.zip" | sha256sum --check --status ||
+    fail 'Empreinte de l’artefact GitHub incorrecte.'
+  unzip -p "$work/artifact.zip" festi-app.tar.gz |
+    tar --extract --gzip --directory "$stage" --no-same-owner --no-same-permissions
+else
+  build=$(mktemp -d /tmp/festi-app-build.XXXXXXXX)
+  chown "$builder:$builder" "$build"
+  github_get "$github/tarball/$sha" |
+    runuser -u "$builder" -- tar -xzf - -C "$build" --strip-components=1
+  runuser -u "$builder" -- env -i HOME="$build" PATH=/usr/local/bin:/usr/bin:/bin \
+    bash -c 'set -e
+      cd "$HOME"
+      npm ci --no-audit --no-fund
+      npm run build
+      npm prune --omit=dev --ignore-scripts --no-audit --no-fund'
+  runuser -u "$builder" -- tar -cf - -C "$build" dist dist-server node_modules package.json package-lock.json |
+    tar -xf - -C "$stage" --no-same-owner --no-same-permissions
 fi
 
-stage=$(mktemp -d "$app/releases/.incoming.XXXXXXXX")
-unzip -p "$work/artifact.zip" festi-app.tar.gz |
-  tar --extract --gzip --directory "$stage" --no-same-owner --no-same-permissions
 [[ -f $stage/dist/index.html && -f $stage/dist-server/server/index.js &&
    -f $stage/dist-server/server/migrate.js && -d $stage/node_modules ]] ||
   fail 'La version compilée est incomplète.'
+if [[ $# == 1 ]]; then
+  printf 'GitHub et le site répondent. Version %s prête à être déployée.\n' "$sha"
+  exit 0
+fi
 chmod -R a+rX "$stage"
 
 install -d -m 700 /var/backups/festi-app
