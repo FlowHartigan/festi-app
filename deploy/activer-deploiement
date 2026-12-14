@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ $EUID == 0 ]] || { printf 'Utiliser sudo pour activer le déploiement.\n' >&2; exit 1; }
+[[ -L /var/www/festi-app/current && -f /var/lib/festi-app/festi.sqlite ]] ||
+  { printf 'Le déploiement Festi App existant est introuvable.\n' >&2; exit 1; }
+
+packages=()
+for package in jq sqlite3; do
+  if ! command -v "$package" >/dev/null; then packages+=("$package"); fi
+done
+PATH=/usr/local/bin:/usr/bin:/bin command -v npm >/dev/null ||
+  { printf 'npm est requis avec le Node.js 24 de Festi App.\n' >&2; exit 1; }
+if ! getent passwd festi-app-build >/dev/null; then
+  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin festi-app-build
+fi
+if (( ${#packages[@]} )); then
+  apt-get update
+  apt-get install -y --no-install-recommends "${packages[@]}"
+fi
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+install -m 0755 festi-app-deploy /usr/local/sbin/festi-app-deploy
+install -m 0644 festi-app-deploy.service festi-app-deploy.timer /etc/systemd/system/
+systemctl daemon-reload
+if ! systemctl start festi-app-deploy.service; then
+  journalctl -u festi-app-deploy.service -n 40 --no-pager
+  exit 1
+fi
+systemctl enable --now festi-app-deploy.timer
+systemctl list-timers festi-app-deploy.timer --no-pager

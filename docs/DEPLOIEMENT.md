@@ -65,43 +65,21 @@ Compiler une nouvelle version séparément, sauvegarder SQLite, basculer le lien
 
 ## Déploiement automatique depuis GitHub Actions
 
-[Le workflow de production](../.github/workflows/production.yml) vérifie le lint, les tests et la compilation sur les PR vers `main`. Chaque mise à jour de `main`, après un merge ou un push direct, déclenche les mêmes vérifications et conserve la version compilée dans un artefact GitHub Actions. Le VPS effectue une requête HTTPS sortante toutes les cinq minutes environ et récupère la version validée la plus récente. Les mises à jour rapprochées peuvent être regroupées.
+[Le workflow de production](../.github/workflows/production.yml) vérifie le lint, les tests et la compilation sur les PR vers `main`. Un push ou un merge sur `main` lance les mêmes vérifications. Toutes les cinq minutes environ, le VPS détecte le dernier commit validé par GitHub Actions, récupère ses sources publiques en HTTPS et compile la version avec un compte dédié. Les mises à jour rapprochées peuvent être regroupées.
 
-L’artefact contient le frontend, l’API et ses dépendances de production. Le service existant continue de lire `/etc/festi-app.env` et `/var/lib/festi-app/festi.sqlite`. Avant la bascule, le script sauvegarde SQLite et vérifie les migrations sur une copie. Il redémarre ensuite `festi-app` et contrôle le site public. Les vérifications et le déploiement s’appliquent à Festi App. Maestro continue d’utiliser sa configuration Nginx et ses services actuels.
+Le service existant continue de lire `/etc/festi-app.env` et `/var/lib/festi-app/festi.sqlite`. Avant la bascule, le script sauvegarde SQLite et vérifie les migrations sur une copie. Il redémarre ensuite `festi-app` et contrôle le site public. Maestro continue d’utiliser sa configuration Nginx et ses services actuels.
 
 ### Activation sur le VPS existant
 
-1. Vérifier le service existant, le port local `3001`, le chemin de Node.js `/usr/bin/node` (version 24.14 ou supérieure dans la branche 24), l’utilisateur système `festi-app`, le chemin SQLite et les droits sur les répertoires de version. Les commandes `curl`, `jq`, `unzip`, `tar`, `sqlite3` et `flock` doivent être disponibles. Le VPS doit joindre `api.github.com`, le stockage des artefacts GitHub et `https://dms-app.fr` en HTTPS.
-2. Créer un jeton GitHub à permissions fines pour le seul dépôt `FlowHartigan/festi-app`, avec la permission **Actions: Read-only**. Dans la session SSH du VPS, créer le fichier privé puis l’ouvrir avec `sudoedit`.
+Lancer cette commande une seule fois dans PowerShell sur le PC qui a déjà accès au VPS.
 
-   ```sh
-   sudo touch /etc/festi-app-deploy.github
-   sudo chown root:root /etc/festi-app-deploy.github
-   sudo chmod 600 /etc/festi-app-deploy.github
-   sudoedit /etc/festi-app-deploy.github
-   ```
+```powershell
+ssh -t -i "$env:USERPROFILE\.ssh\festi-app-vps" ubuntu@vps-328a8329.vps.ovh.ca 'set -eo pipefail; d=$(mktemp -d /tmp/festi-app.XXXXXXXX); curl -fsSL https://codeload.github.com/FlowHartigan/festi-app/tar.gz/refs/heads/main | tar -xz --strip-components=1 -C $d; sudo bash $d/deploy/activer-deploiement'
+```
 
-   Enregistrer une seule ligne au format `Authorization: Bearer <jeton>`. GitHub exige une authentification pour le téléchargement. Renouveler le jeton à son expiration.
-3. Depuis une copie du dépôt contenant ces fichiers, installer le script et les unités.
+Le script installe les commandes manquantes, déploie la dernière version validée et active le timer. Les prochains `git push` sur `main` suffisent. Le Node.js 24 et npm du VPS servent à la compilation. Le VPS doit joindre GitHub, le registre npm et le site public en HTTPS.
 
-   ```sh
-   sudo install -m 0755 deploy/festi-app-deploy /usr/local/sbin/festi-app-deploy
-   sudo install -m 0644 deploy/festi-app-deploy.{service,timer} /etc/systemd/system/
-   sudo systemctl daemon-reload
-   ```
-
-4. Après le premier workflow réussi sur `main`, télécharger et vérifier l’artefact sans basculer de version.
-
-   ```sh
-   sudo /usr/local/sbin/festi-app-deploy --check
-   ```
-
-   Quand cette vérification est réussie, activer le timer. Cette commande autorise la première mise à jour automatique.
-
-   ```sh
-   sudo systemctl enable --now festi-app-deploy.timer
-   sudo journalctl -u festi-app-deploy.service -n 50
-   ```
+Pour vérifier ultérieurement la version disponible, lancer `sudo /usr/local/sbin/festi-app-deploy --check`.
 
 ### Échec ou retour arrière
 
